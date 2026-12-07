@@ -6,12 +6,21 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 from dotenv import load_dotenv
-from groq import Groq
+from groq import Groq, NotFoundError
 
 load_dotenv()
 
 TZ = ZoneInfo("Asia/Karachi")
 PROGRESS_FILE = Path("progress_log.json")
+
+FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-20b",
+]
 
 # Anonymized backend context (no personal identifiers)
 BACKEND_CONTEXT = {
@@ -97,6 +106,37 @@ DEFAULT_PROGRESS = {
 }
 
 
+def get_api_key() -> str:
+    env_key = os.getenv("GROQ_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        secret_key = st.secrets.get("GROQ_API_KEY", "").strip()
+        if secret_key:
+            return secret_key
+    except Exception:
+        pass
+    return ""
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_available_models(api_key: str) -> list[str]:
+    """Fetch live chat-capable models from Groq, prioritizing openai/gpt-oss-120b."""
+    try:
+        client = Groq(api_key=api_key)
+        models = client.models.list().data
+        excluded = ("whisper", "guard", "tts", "orpheus", "playai")
+        chat_ids = [
+            m.id for m in models
+            if m.id and not any(tok in m.id.lower() for tok in excluded)
+        ]
+        preferred = [m for m in FALLBACK_MODELS if m in chat_ids]
+        others = sorted([m for m in chat_ids if m not in preferred])
+        return preferred + others if (preferred or others) else FALLBACK_MODELS
+    except Exception:
+        return FALLBACK_MODELS
+
+
 def load_progress() -> dict:
     if PROGRESS_FILE.exists():
         try:
@@ -126,15 +166,27 @@ def build_system_prompt(progress: dict, now: datetime) -> str:
     )
 
 
-def call_groq(api_key: str, model: str, messages: list[dict]) -> str:
+def call_groq(api_key: str, model: str, available_models: list[str], messages: list[dict]) -> str:
     client = Groq(api_key=api_key)
-    resp = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=0.4,
-        max_tokens=900,
-    )
-    return resp.choices[0].message.content
+    candidates = [model] + [m for m in available_models if m != model]
+    last_err = None
+    for candidate in candidates[:3]:
+        try:
+            resp = client.chat.completions.create(
+                model=candidate,
+                messages=messages,
+                temperature=0.4,
+                max_tokens=900,
+            )
+            if candidate != model:
+                st.toast(f"Switched to available model: {candidate}", icon="🔄")
+            return resp.choices[0].message.content
+        except NotFoundError as e:
+            last_err = e
+            continue
+        except Exception as e:
+            return f"⚠️ Groq API error: {e}"
+    return f"⚠️ No matching Groq model found (`{model}`). Try selecting another model in the sidebar. Details: {last_err}"
 
 
 st.set_page_config(page_title="Academic Ops & Study Strategist", page_icon="📚", layout="wide")
@@ -145,12 +197,15 @@ progress = load_progress()
 
 with st.sidebar:
     st.header("⚙️ Configuration")
-    api_key = os.getenv("GROQ_API_KEY") or st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+    stored_key = get_api_key()
+    api_key = stored_key or st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+    available_models = fetch_available_models(api_key) if api_key else FALLBACK_MODELS
+    default_idx = available_models.index("openai/gpt-oss-120b") if "openai/gpt-oss-120b" in available_models else 0
     model = st.selectbox(
         "Free Groq Model",
-        options=["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
-        index=0,
-        help="llama-3.3-70b-versatile: best reasoning (1,000 req/day). llama-3.1-8b-instant: fastest (14,400 req/day).",
+        options=available_models,
+        index=default_idx,
+        help="Defaults to openai/gpt-oss-120b when available on your Groq account.",
     )
     st.caption(f"Local Time: {now.strftime('%a %d %b %Y, %H:%M PKT')}")
 
@@ -216,7 +271,7 @@ with col_right:
         st.session_state["messages"] = []
 
     if not api_key:
-        st.info("Add your free `GROQ_API_KEY` in `.env` or the sidebar to start your proactive check-in.")
+        st.info("Add your free `GROQ_API_KEY` in `.env`, Streamlit Cloud Secrets, or the sidebar to start.")
     else:
         if st.button("✨ Prompt Me on Today's Progress", use_container_width=True):
             st.session_state["pending_prompt"] = (
@@ -229,7 +284,7 @@ with col_right:
             st.session_state["messages"].append({"role": "user", "content": user_msg})
             with st.spinner("Thinking with Groq..."):
                 full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
-                reply = call_groq(api_key, model, full_msgs)
+                reply = call_groq(api_key, model, available_models, full_msgs)
             st.session_state["messages"].append({"role": "assistant", "content": reply})
 
         for msg in st.session_state["messages"]:
@@ -243,6 +298,6 @@ with col_right:
             with st.chat_message("assistant"):
                 with st.spinner("Thinking with Groq..."):
                     full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
-                    reply = call_groq(api_key, model, full_msgs)
+                    reply = call_groq(api_key, model, available_models, full_msgs)
                 st.markdown(reply)
             st.session_state["messages"].append({"role": "assistant", "content": reply})
