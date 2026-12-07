@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from datetime import datetime
@@ -102,6 +103,7 @@ DEFAULT_PROGRESS = {
         "EE-326": {"lectures_done": 28, "lectures_total": 30, "notes": "Only last 2 lectures remaining."},
         "OHS-101": {"lectures_done": 20, "lectures_total": 24, "notes": "Need 1-2 page recall sheet."},
     },
+    "synced_qalam_grades": {},  # Populated automatically via Qalam bookmarklet / bulk JSON
     "daily_checkins": [],
 }
 
@@ -121,7 +123,6 @@ def get_api_key() -> str:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_available_models(api_key: str) -> list[str]:
-    """Fetch live chat-capable models from Groq, prioritizing openai/gpt-oss-120b."""
     try:
         client = Groq(api_key=api_key)
         models = client.models.list().data
@@ -140,14 +141,34 @@ def fetch_available_models(api_key: str) -> list[str]:
 def load_progress() -> dict:
     if PROGRESS_FILE.exists():
         try:
-            return json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+            data = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+            data.setdefault("synced_qalam_grades", {})
+            return data
         except json.JSONDecodeError:
             pass
-    return DEFAULT_PROGRESS.copy()
+    return json.loads(json.dumps(DEFAULT_PROGRESS))
 
 
 def save_progress(data: dict) -> None:
     PROGRESS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def build_bookmarklet(app_url: str) -> str:
+    """One-click JS bookmarklet that extracts all visible Qalam grade tables and opens the app."""
+    js = (
+        "javascript:(function(){"
+        "var rows=[];"
+        "document.querySelectorAll('table tr').forEach(function(tr){"
+        "var cells=Array.from(tr.querySelectorAll('th,td')).map(function(c){return c.innerText.trim();});"
+        "if(cells.length>=2)rows.push(cells);"
+        "});"
+        "var payload={url:location.href,title:document.title,tables:rows.slice(0,250)};"
+        "var b64=btoa(unescape(encodeURIComponent(JSON.stringify(payload))));"
+        f"var target='{app_url.rstrip('/')}/?qalam_data='+encodeURIComponent(b64);"
+        "window.open(target,'_blank');"
+        "})();"
+    )
+    return js
 
 
 def build_system_prompt(progress: dict, now: datetime) -> str:
@@ -155,14 +176,14 @@ def build_system_prompt(progress: dict, now: datetime) -> str:
         "You are an anonymous, proactive personal academic operations planner and study strategist. "
         f"Current local time (Asia/Karachi): {now.strftime('%A, %Y-%m-%d %H:%M PKT')}.\n\n"
         "You have full visibility into the user's anonymized schedule, exam datesheet, course priorities, "
-        "Namaz windows, gym/library rules, and live lecture progress below:\n"
+        "Namaz windows, gym/library rules, live lecture progress, and any synced Qalam/LMS grade data below:\n"
         f"BACKEND_CONTEXT:\n{json.dumps(BACKEND_CONTEXT, indent=2)}\n\n"
         f"CURRENT_PROGRESS:\n{json.dumps(progress, indent=2)}\n\n"
         "INSTRUCTIONS:\n"
         "1. Be concise, direct, and encouraging.\n"
-        "2. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
-        "3. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown.\n"
-        "4. Prioritize EE-232 (highest) and EE-260, protect the Jan 4-7 back-to-back exam bottleneck, and use the 15% buffer when behind."
+        "2. If `synced_qalam_grades` has data, analyze every subject's mids, quizzes, and class averages to flag which subjects need SEVERE help for an A grade.\n"
+        "3. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
+        "4. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown."
     )
 
 
@@ -186,7 +207,7 @@ def call_groq(api_key: str, model: str, available_models: list[str], messages: l
             continue
         except Exception as e:
             return f"⚠️ Groq API error: {e}"
-    return f"⚠️ No matching Groq model found (`{model}`). Try selecting another model in the sidebar. Details: {last_err}"
+    return f"⚠️ No matching Groq model found (`{model}`). Details: {last_err}"
 
 
 st.set_page_config(page_title="Academic Ops & Study Strategist", page_icon="📚", layout="wide")
@@ -194,6 +215,25 @@ st.title("📚 Daily Academic Ops & Study Strategist")
 
 now = datetime.now(TZ)
 progress = load_progress()
+
+# Auto-import from Qalam Bookmarklet URL query param (?qalam_data=...)
+if "qalam_data" in st.query_params:
+    try:
+        raw_b64 = st.query_params["qalam_data"]
+        decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+        progress["synced_qalam_grades"] = {
+            "synced_at": now.isoformat(timespec="minutes"),
+            "data": decoded,
+        }
+        save_progress(progress)
+        st.query_params.clear()
+        st.toast("Qalam grades auto-synced!", icon="🚀")
+        st.session_state["pending_prompt"] = (
+            "I just auto-synced my Qalam gradebook tables. Analyze all subjects' mids, quizzes, and class averages, "
+            "tell me which subjects need SEVERE help for an A grade, and adjust my study priorities."
+        )
+    except Exception as e:
+        st.warning(f"Could not decode Qalam sync payload: {e}")
 
 with st.sidebar:
     st.header("⚙️ Configuration")
@@ -205,7 +245,7 @@ with st.sidebar:
         "Free Groq Model",
         options=available_models,
         index=default_idx,
-        help="Defaults to openai/gpt-oss-120b when available on your Groq account.",
+        help="Defaults to openai/gpt-oss-120b.",
     )
     st.caption(f"Local Time: {now.strftime('%a %d %b %Y, %H:%M PKT')}")
 
@@ -215,54 +255,76 @@ with st.sidebar:
     for item in BACKEND_CONTEXT["weekly_timetable"].get(today_name, []):
         st.markdown(f"- {item}")
 
-col_left, col_right = st.columns([1, 1.4], gap="large")
+col_left, col_right = st.columns([1.05, 1.35], gap="large")
 
 with col_left:
-    st.subheader("📈 Lecture & Course Progress")
-    updated = False
-    for code, info in progress["courses"].items():
-        meta = BACKEND_CONTEXT["course_priorities"][code]
-        with st.expander(f"{code} — {meta['name']} ({meta['priority']})", expanded=(code == "EE-232")):
-            done = st.number_input(
-                f"{code} Lectures Covered",
-                min_value=0,
-                max_value=info["lectures_total"],
-                value=info["lectures_done"],
-                key=f"lec_{code}",
+    tab_lectures, tab_sync, tab_checkin = st.tabs(["📈 Lectures", "⚡ 1-Click Qalam Sync", "📝 Check-In"])
+
+    with tab_lectures:
+        updated = False
+        for code, info in progress["courses"].items():
+            meta = BACKEND_CONTEXT["course_priorities"][code]
+            with st.expander(f"{code} — {meta['name']} ({meta['priority']})", expanded=(code == "EE-232")):
+                done = st.number_input(
+                    f"{code} Lectures Covered",
+                    min_value=0,
+                    max_value=info["lectures_total"],
+                    value=info["lectures_done"],
+                    key=f"lec_{code}",
+                )
+                notes = st.text_input(f"{code} Current Topic / Blocker", value=info["notes"], key=f"note_{code}")
+                if done != info["lectures_done"] or notes != info["notes"]:
+                    progress["courses"][code]["lectures_done"] = int(done)
+                    progress["courses"][code]["notes"] = notes
+                    updated = True
+                st.progress(done / max(info["lectures_total"], 1))
+        if updated:
+            save_progress(progress)
+            st.toast("Lecture progress saved!", icon="✅")
+
+    with tab_sync:
+        st.markdown("**Zero-Manual-Entry Qalam Sync (Bookmarklet)**")
+        st.caption("Because Qalam uses 2FA and has no student API, this bookmarklet reads your open Qalam Results/Gradebook page in your own browser (no password shared) and sends all courses here in one click.")
+        app_url = st.text_input("Your Streamlit App URL", value="https://your-app-name.streamlit.app")
+        st.code(build_bookmarklet(app_url), language="text")
+        st.caption("1. Create a browser bookmark and paste the `javascript:...` code above as its URL.\n2. Open Qalam → Results/Gradebook, then click the bookmark once.")
+
+        st.divider()
+        synced = progress.get("synced_qalam_grades", {})
+        if synced:
+            st.success(f"Last synced: {synced.get('synced_at', 'Unknown')}")
+            with st.expander("View Synced Qalam Table Data"):
+                st.json(synced.get("data", {}))
+            if st.button("🚨 Diagnose Synced Grades for A-Grade Risk", use_container_width=True):
+                st.session_state["pending_prompt"] = (
+                    "Analyze my synced Qalam grade data across all courses. Identify where my mids/quizzes are below "
+                    "class average, flag which subjects need SEVERE help for an A grade, and update my study focus."
+                )
+        else:
+            st.info("No Qalam data synced yet. Click your bookmarklet on Qalam to auto-import all courses at once.")
+
+    with tab_checkin:
+        with st.form("checkin_form", clear_on_submit=True):
+            mood = st.select_slider("Energy / Focus Today", options=["Low", "Moderate", "High"], value="Moderate")
+            completed = st.text_area("What did you finish today (lectures, labs, gym, research)?")
+            blocker = st.text_input("Anything missed or blocking you?")
+            submitted = st.form_submit_button("Log & Ask Strategist")
+
+        if submitted and (completed or blocker):
+            entry = {
+                "timestamp": now.isoformat(timespec="minutes"),
+                "energy": mood,
+                "completed": completed,
+                "blocker": blocker,
+            }
+            progress["daily_checkins"].append(entry)
+            progress["daily_checkins"] = progress["daily_checkins"][-14:]
+            save_progress(progress)
+            st.session_state["pending_prompt"] = (
+                f"Daily check-in logged ({now.strftime('%a %H:%M')}): Energy={mood}. "
+                f"Completed: {completed or 'None noted'}. Blocker: {blocker or 'None'}. "
+                "Review my progress, adjust my next study block if needed, and ask me 1-2 specific follow-up questions."
             )
-            notes = st.text_input(f"{code} Current Topic / Blocker", value=info["notes"], key=f"note_{code}")
-            if done != info["lectures_done"] or notes != info["notes"]:
-                progress["courses"][code]["lectures_done"] = int(done)
-                progress["courses"][code]["notes"] = notes
-                updated = True
-            st.progress(done / max(info["lectures_total"], 1))
-
-    if updated:
-        save_progress(progress)
-        st.toast("Progress saved!", icon="✅")
-
-    st.subheader("📝 Quick Daily Check-In")
-    with st.form("checkin_form", clear_on_submit=True):
-        mood = st.select_slider("Energy / Focus Today", options=["Low", "Moderate", "High"], value="Moderate")
-        completed = st.text_area("What did you finish today (lectures, labs, gym, research)?")
-        blocker = st.text_input("Anything missed or blocking you?")
-        submitted = st.form_submit_button("Log & Ask Strategist")
-
-    if submitted and (completed or blocker):
-        entry = {
-            "timestamp": now.isoformat(timespec="minutes"),
-            "energy": mood,
-            "completed": completed,
-            "blocker": blocker,
-        }
-        progress["daily_checkins"].append(entry)
-        progress["daily_checkins"] = progress["daily_checkins"][-14:]
-        save_progress(progress)
-        st.session_state["pending_prompt"] = (
-            f"Daily check-in logged ({now.strftime('%a %H:%M')}): Energy={mood}. "
-            f"Completed: {completed or 'None noted'}. Blocker: {blocker or 'None'}. "
-            "Review my lecture progress, adjust my next study block if needed, and ask me 1-2 specific follow-up questions."
-        )
 
 with col_right:
     st.subheader("🤖 Proactive Groq Strategist")
@@ -276,7 +338,7 @@ with col_right:
         if st.button("✨ Prompt Me on Today's Progress", use_container_width=True):
             st.session_state["pending_prompt"] = (
                 f"It is {now.strftime('%A, %b %d at %H:%M PKT')}. Based on my timetable, upcoming quizzes/exams, "
-                "and current lecture progress, prompt me on what I should be working on right now and ask how my latest lectures/tasks went."
+                "lecture progress, and any synced Qalam grades, prompt me on what I should be working on right now."
             )
 
         if "pending_prompt" in st.session_state:
