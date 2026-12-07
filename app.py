@@ -103,7 +103,7 @@ DEFAULT_PROGRESS = {
         "EE-326": {"lectures_done": 28, "lectures_total": 30, "notes": "Only last 2 lectures remaining."},
         "OHS-101": {"lectures_done": 20, "lectures_total": 24, "notes": "Need 1-2 page recall sheet."},
     },
-    "synced_qalam_grades": {},  # Populated automatically via Qalam bookmarklet / bulk JSON
+    "synced_qalam_pages": {},  # Accumulates each synced Qalam page/course
     "daily_checkins": [],
 }
 
@@ -142,7 +142,7 @@ def load_progress() -> dict:
     if PROGRESS_FILE.exists():
         try:
             data = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
-            data.setdefault("synced_qalam_grades", {})
+            data.setdefault("synced_qalam_pages", {})
             return data
         except json.JSONDecodeError:
             pass
@@ -154,7 +154,7 @@ def save_progress(data: dict) -> None:
 
 
 def build_bookmarklet(app_url: str) -> str:
-    """One-click JS bookmarklet that extracts all visible Qalam grade tables and opens the app."""
+    """Scrapes both table rows and card/text blocks from any open Qalam page and sends them to the app."""
     js = (
         "javascript:(function(){"
         "var rows=[];"
@@ -162,10 +162,15 @@ def build_bookmarklet(app_url: str) -> str:
         "var cells=Array.from(tr.querySelectorAll('th,td')).map(function(c){return c.innerText.trim();});"
         "if(cells.length>=2)rows.push(cells);"
         "});"
-        "var payload={url:location.href,title:document.title,tables:rows.slice(0,250)};"
+        "var cards=[];"
+        "document.querySelectorAll('.card,.uk-card,[class*=card]').forEach(function(el){"
+        "var t=el.innerText.replace(/\\s+/g,' ').trim();"
+        "if(t.length>5&&t.length<400)cards.push(t);"
+        "});"
+        "var snippet=rows.length?{}:{text:document.body.innerText.slice(0,2500)};"
+        "var payload=Object.assign({url:location.pathname,title:document.title,tables:rows.slice(0,200),cards:cards.slice(0,30)},snippet);"
         "var b64=btoa(unescape(encodeURIComponent(JSON.stringify(payload))));"
-        f"var target='{app_url.rstrip('/')}/?qalam_data='+encodeURIComponent(b64);"
-        "window.open(target,'_blank');"
+        f"window.open('{app_url.rstrip('/')}/?qalam_data='+encodeURIComponent(b64),'_blank');"
         "})();"
     )
     return js
@@ -176,12 +181,12 @@ def build_system_prompt(progress: dict, now: datetime) -> str:
         "You are an anonymous, proactive personal academic operations planner and study strategist. "
         f"Current local time (Asia/Karachi): {now.strftime('%A, %Y-%m-%d %H:%M PKT')}.\n\n"
         "You have full visibility into the user's anonymized schedule, exam datesheet, course priorities, "
-        "Namaz windows, gym/library rules, live lecture progress, and any synced Qalam/LMS grade data below:\n"
+        "Namaz windows, gym/library rules, live lecture progress, and any synced Qalam grade pages below:\n"
         f"BACKEND_CONTEXT:\n{json.dumps(BACKEND_CONTEXT, indent=2)}\n\n"
         f"CURRENT_PROGRESS:\n{json.dumps(progress, indent=2)}\n\n"
         "INSTRUCTIONS:\n"
         "1. Be concise, direct, and encouraging.\n"
-        "2. If `synced_qalam_grades` has data, analyze every subject's mids, quizzes, and class averages to flag which subjects need SEVERE help for an A grade.\n"
+        "2. If `synced_qalam_pages` has data, analyze every subject's mids, quizzes, and class averages to flag which subjects need SEVERE help for an A grade.\n"
         "3. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
         "4. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown."
     )
@@ -221,16 +226,17 @@ if "qalam_data" in st.query_params:
     try:
         raw_b64 = st.query_params["qalam_data"]
         decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
-        progress["synced_qalam_grades"] = {
+        page_key = decoded.get("url") or decoded.get("title") or "qalam_page"
+        progress["synced_qalam_pages"][page_key] = {
             "synced_at": now.isoformat(timespec="minutes"),
             "data": decoded,
         }
         save_progress(progress)
         st.query_params.clear()
-        st.toast("Qalam grades auto-synced!", icon="🚀")
+        st.toast(f"Synced Qalam page: {page_key}", icon="🚀")
         st.session_state["pending_prompt"] = (
-            "I just auto-synced my Qalam gradebook tables. Analyze all subjects' mids, quizzes, and class averages, "
-            "tell me which subjects need SEVERE help for an A grade, and adjust my study priorities."
+            f"I just synced my Qalam page ({page_key}). Analyze any mids, quizzes, attendance, or class averages "
+            "visible in my synced Qalam data, tell me which subjects need SEVERE help for an A grade, and adjust my study priorities."
         )
     except Exception as e:
         st.warning(f"Could not decode Qalam sync payload: {e}")
@@ -239,6 +245,8 @@ with st.sidebar:
     st.header("⚙️ Configuration")
     stored_key = get_api_key()
     api_key = stored_key or st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+    if not stored_key:
+        st.caption("Tip: Add `GROQ_API_KEY = \"gsk_...\"` in Streamlit Cloud **Manage app → Settings → Secrets** so new tabs never ask for it again.")
     available_models = fetch_available_models(api_key) if api_key else FALLBACK_MODELS
     default_idx = available_models.index("openai/gpt-oss-120b") if "openai/gpt-oss-120b" in available_models else 0
     model = st.selectbox(
@@ -284,24 +292,24 @@ with col_left:
 
     with tab_sync:
         st.markdown("**Zero-Manual-Entry Qalam Sync (Bookmarklet)**")
-        st.caption("Because Qalam uses 2FA and has no student API, this bookmarklet reads your open Qalam Results/Gradebook page in your own browser (no password shared) and sends all courses here in one click.")
+        st.caption("Open each Qalam course's **Results / Gradebook** page (where Mids & Quizzes are shown, not the main dashboard) and click `Sync Qalam`. Each click accumulates that course here.")
         app_url = st.text_input("Your Streamlit App URL", value="https://your-app-name.streamlit.app")
         st.code(build_bookmarklet(app_url), language="text")
-        st.caption("1. Create a browser bookmark and paste the `javascript:...` code above as its URL.\n2. Open Qalam → Results/Gradebook, then click the bookmark once.")
 
         st.divider()
-        synced = progress.get("synced_qalam_grades", {})
-        if synced:
-            st.success(f"Last synced: {synced.get('synced_at', 'Unknown')}")
-            with st.expander("View Synced Qalam Table Data"):
-                st.json(synced.get("data", {}))
-            if st.button("🚨 Diagnose Synced Grades for A-Grade Risk", use_container_width=True):
+        synced_pages = progress.get("synced_qalam_pages", {})
+        if synced_pages:
+            st.success(f"Synced {len(synced_pages)} Qalam page(s)")
+            for p_key, p_val in synced_pages.items():
+                with st.expander(f"{p_key} (synced {p_val.get('synced_at', '')})"):
+                    st.json(p_val.get("data", {}))
+            if st.button("🚨 Diagnose All Synced Grades for A-Grade Risk", use_container_width=True):
                 st.session_state["pending_prompt"] = (
-                    "Analyze my synced Qalam grade data across all courses. Identify where my mids/quizzes are below "
+                    "Analyze all my synced Qalam pages. Identify where my mids/quizzes are below "
                     "class average, flag which subjects need SEVERE help for an A grade, and update my study focus."
                 )
         else:
-            st.info("No Qalam data synced yet. Click your bookmarklet on Qalam to auto-import all courses at once.")
+            st.info("No Qalam data synced yet. Open a Qalam Results/Gradebook page and click `Sync Qalam`.")
 
     with tab_checkin:
         with st.form("checkin_form", clear_on_submit=True):
@@ -333,7 +341,7 @@ with col_right:
         st.session_state["messages"] = []
 
     if not api_key:
-        st.info("Add your free `GROQ_API_KEY` in `.env`, Streamlit Cloud Secrets, or the sidebar to start.")
+        st.info("Add your free `GROQ_API_KEY` in Streamlit Cloud Secrets (recommended) or the sidebar to start.")
     else:
         if st.button("✨ Prompt Me on Today's Progress", use_container_width=True):
             st.session_state["pending_prompt"] = (
