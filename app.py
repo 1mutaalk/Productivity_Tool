@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import requests
 import streamlit as st
 from dotenv import load_dotenv
 from groq import Groq, NotFoundError
@@ -13,6 +14,7 @@ load_dotenv()
 
 TZ = ZoneInfo("Asia/Karachi")
 PROGRESS_FILE = Path("progress_log.json")
+GIST_FILENAME = "nust_academic_progress.json"
 
 FALLBACK_MODELS = [
     "openai/gpt-oss-120b",
@@ -103,19 +105,19 @@ DEFAULT_PROGRESS = {
         "EE-326": {"lectures_done": 28, "lectures_total": 30, "notes": "Only last 2 lectures remaining."},
         "OHS-101": {"lectures_done": 20, "lectures_total": 24, "notes": "Need 1-2 page recall sheet."},
     },
-    "synced_qalam_pages": {},  # Accumulates each synced Qalam page/course
+    "synced_qalam_pages": {},
     "daily_checkins": [],
 }
 
 
-def get_api_key() -> str:
-    env_key = os.getenv("GROQ_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def get_secret(name: str) -> str:
+    val = os.getenv(name, "").strip()
+    if val:
+        return val
     try:
-        secret_key = st.secrets.get("GROQ_API_KEY", "").strip()
-        if secret_key:
-            return secret_key
+        s_val = st.secrets.get(name, "").strip()
+        if s_val:
+            return s_val
     except Exception:
         pass
     return ""
@@ -138,23 +140,56 @@ def fetch_available_models(api_key: str) -> list[str]:
         return FALLBACK_MODELS
 
 
-def load_progress() -> dict:
+def load_progress() -> tuple[dict, str]:
+    """Load progress from private GitHub Gist if configured; otherwise fall back to local JSON."""
+    gh_token = get_secret("GITHUB_TOKEN")
+    gist_id = get_secret("GIST_ID")
+
+    if gh_token and gist_id:
+        try:
+            r = requests.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"},
+                timeout=8,
+            )
+            if r.ok:
+                files = r.json().get("files", {})
+                if GIST_FILENAME in files and files[GIST_FILENAME].get("content"):
+                    data = json.loads(files[GIST_FILENAME]["content"])
+                    data.setdefault("synced_qalam_pages", {})
+                    return data, "☁️ GitHub Gist (Cloud Synced)"
+        except Exception:
+            pass
+
     if PROGRESS_FILE.exists():
         try:
             data = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
             data.setdefault("synced_qalam_pages", {})
-            return data
+            return data, "⚠️ Local Ephemeral Storage"
         except json.JSONDecodeError:
             pass
-    return json.loads(json.dumps(DEFAULT_PROGRESS))
+    return json.loads(json.dumps(DEFAULT_PROGRESS)), "⚠️ Local Ephemeral Storage"
 
 
 def save_progress(data: dict) -> None:
-    PROGRESS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    payload = json.dumps(data, indent=2)
+    PROGRESS_FILE.write_text(payload, encoding="utf-8")
+
+    gh_token = get_secret("GITHUB_TOKEN")
+    gist_id = get_secret("GIST_ID")
+    if gh_token and gist_id:
+        try:
+            requests.patch(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"},
+                json={"files": {GIST_FILENAME: {"content": payload}}},
+                timeout=8,
+            )
+        except Exception as e:
+            st.toast(f"Cloud save warning: {e}", icon="⚠️")
 
 
 def build_bookmarklet(app_url: str) -> str:
-    """Scrapes both table rows and card/text blocks from any open Qalam page and sends them to the app."""
     js = (
         "javascript:(function(){"
         "var rows=[];"
@@ -184,11 +219,15 @@ def build_system_prompt(progress: dict, now: datetime) -> str:
         "Namaz windows, gym/library rules, live lecture progress, and any synced Qalam grade pages below:\n"
         f"BACKEND_CONTEXT:\n{json.dumps(BACKEND_CONTEXT, indent=2)}\n\n"
         f"CURRENT_PROGRESS:\n{json.dumps(progress, indent=2)}\n\n"
-        "INSTRUCTIONS:\n"
-        "1. Be concise, direct, and encouraging.\n"
-        "2. If `synced_qalam_pages` has data, analyze every subject's mids, quizzes, and class averages to flag which subjects need SEVERE help for an A grade.\n"
-        "3. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
-        "4. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown."
+        "GRADING & INTERPRETATION RULES (CRITICAL):\n"
+        "1. In Qalam/LMS tables, any score of 0, 0.0, or 0% (especially when the class average is also 0 or blank) means "
+        "**RESULT NOT UPLOADED YET**—NEVER treat it as zero marks obtained or a failing score.\n"
+        "2. Evaluate performance using **relative grading**: compare the user's non-zero obtained marks/percentage against the **overall class average** for each assessment.\n"
+        "3. Only flag a subject as needing **SEVERE HELP** for an A grade if its uploaded (non-zero) mids/quizzes are meaningfully below the class average OR its lecture standing is far behind (e.g., EE-232).\n\n"
+        "GENERAL INSTRUCTIONS:\n"
+        "4. Be concise, direct, and encouraging.\n"
+        "5. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
+        "6. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown."
     )
 
 
@@ -219,9 +258,8 @@ st.set_page_config(page_title="Academic Ops & Study Strategist", page_icon="📚
 st.title("📚 Daily Academic Ops & Study Strategist")
 
 now = datetime.now(TZ)
-progress = load_progress()
+progress, storage_status = load_progress()
 
-# Auto-import from Qalam Bookmarklet URL query param (?qalam_data=...)
 if "qalam_data" in st.query_params:
     try:
         raw_b64 = st.query_params["qalam_data"]
@@ -235,18 +273,16 @@ if "qalam_data" in st.query_params:
         st.query_params.clear()
         st.toast(f"Synced Qalam page: {page_key}", icon="🚀")
         st.session_state["pending_prompt"] = (
-            f"I just synced my Qalam page ({page_key}). Analyze any mids, quizzes, attendance, or class averages "
-            "visible in my synced Qalam data, tell me which subjects need SEVERE help for an A grade, and adjust my study priorities."
+            f"I just synced my Qalam page ({page_key}). Compare my uploaded (non-zero) mids/quizzes against the overall class average "
+            "(treating any 0 or 0% as not uploaded yet), tell me which subjects need SEVERE help for an A grade, and adjust my study priorities."
         )
     except Exception as e:
         st.warning(f"Could not decode Qalam sync payload: {e}")
 
 with st.sidebar:
     st.header("⚙️ Configuration")
-    stored_key = get_api_key()
+    stored_key = get_secret("GROQ_API_KEY")
     api_key = stored_key or st.text_input("Groq API Key", type="password", placeholder="gsk_...")
-    if not stored_key:
-        st.caption("Tip: Add `GROQ_API_KEY = \"gsk_...\"` in Streamlit Cloud **Manage app → Settings → Secrets** so new tabs never ask for it again.")
     available_models = fetch_available_models(api_key) if api_key else FALLBACK_MODELS
     default_idx = available_models.index("openai/gpt-oss-120b") if "openai/gpt-oss-120b" in available_models else 0
     model = st.selectbox(
@@ -255,6 +291,13 @@ with st.sidebar:
         index=default_idx,
         help="Defaults to openai/gpt-oss-120b.",
     )
+    st.caption(f"Storage: {storage_status}")
+    if "Local" in storage_status:
+        with st.expander("☁️ Enable Permanent Cloud Storage"):
+            st.markdown(
+                "Add `GITHUB_TOKEN` (classic token with `gist` scope) and `GIST_ID` (from a secret Gist at `gist.github.com` containing `{}`) "
+                "to **Manage app → Settings → Secrets**."
+            )
     st.caption(f"Local Time: {now.strftime('%a %d %b %Y, %H:%M PKT')}")
 
     st.divider()
@@ -292,7 +335,7 @@ with col_left:
 
     with tab_sync:
         st.markdown("**Zero-Manual-Entry Qalam Sync (Bookmarklet)**")
-        st.caption("Open each Qalam course's **Results / Gradebook** page (where Mids & Quizzes are shown, not the main dashboard) and click `Sync Qalam`. Each click accumulates that course here.")
+        st.caption("Open each Qalam course's **Results / Gradebook** page (where Mids & Quizzes are shown) and click `Sync Qalam`.")
         app_url = st.text_input("Your Streamlit App URL", value="https://your-app-name.streamlit.app")
         st.code(build_bookmarklet(app_url), language="text")
 
@@ -305,8 +348,8 @@ with col_left:
                     st.json(p_val.get("data", {}))
             if st.button("🚨 Diagnose All Synced Grades for A-Grade Risk", use_container_width=True):
                 st.session_state["pending_prompt"] = (
-                    "Analyze all my synced Qalam pages. Identify where my mids/quizzes are below "
-                    "class average, flag which subjects need SEVERE help for an A grade, and update my study focus."
+                    "Analyze all my synced Qalam pages. Compare my non-zero uploaded marks against the overall class average "
+                    "(treat any 0 or 0% as result not uploaded yet), flag which subjects need SEVERE help for an A grade, and update my study focus."
                 )
         else:
             st.info("No Qalam data synced yet. Open a Qalam Results/Gradebook page and click `Sync Qalam`.")
