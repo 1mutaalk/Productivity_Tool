@@ -1,0 +1,248 @@
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import streamlit as st
+from dotenv import load_dotenv
+from groq import Groq
+
+load_dotenv()
+
+TZ = ZoneInfo("Asia/Karachi")
+PROGRESS_FILE = Path("progress_log.json")
+
+# Anonymized backend context (no personal identifiers)
+BACKEND_CONTEXT = {
+    "academic_profile": {
+        "program": "5th Semester Electrical Engineering (Section D)",
+        "campus": "H-12 Campus, Islamabad",
+        "classes_end": "2026-12-29",
+    },
+    "exam_datesheet": [
+        {"date": "2027-01-01", "time": "09:30-12:30", "course": "EE-326 Probability & Statistics"},
+        {"date": "2027-01-04", "time": "13:30-16:30", "course": "EE-344 Wave Propagation & Antennas"},
+        {"date": "2027-01-05", "time": "09:30-12:30", "course": "OHS-101 Occupational Health & Safety"},
+        {"date": "2027-01-06", "time": "09:30-12:30", "course": "EE-232 Signals & Systems"},
+        {"date": "2027-01-07", "time": "13:30-16:30", "course": "EE-260 Electrical Machines"},
+    ],
+    "course_priorities": {
+        "EE-232": {
+            "name": "Signals & Systems",
+            "priority": "HIGHEST (Weakest / Far Behind)",
+            "text": "Oppenheim",
+            "focus": "Sampling, Laplace Transforms, ROC, LTI stability; pre-emptive lock before Jan 4-7 bottleneck.",
+        },
+        "EE-260": {
+            "name": "Electrical Machines",
+            "priority": "MODERATE-HIGH",
+            "text": "Chapman",
+            "focus": "Induction Motors (L26-27+), Synchronous Generators, numericals & quizzes.",
+        },
+        "EE-344": {
+            "name": "Wave Propagation & Antennas",
+            "priority": "MODERATE + Immediate Quiz",
+            "text": "Cheng / Sadiku",
+            "focus": "Smith Chart admittance & stub-matching (lambda-scale method), waveguides, antennas.",
+        },
+        "EE-326": {
+            "name": "Probability & Statistics",
+            "priority": "STRONG / MAINTENANCE",
+            "text": "Walpole",
+            "focus": "Catch up on last 2 lectures + timed past-paper mocks on Dec 30-31.",
+        },
+        "OHS-101": {
+            "name": "Occupational Health & Safety",
+            "priority": "LOW OVERHEAD",
+            "text": "Lecture Slides",
+            "focus": "Condense slides into a 1-2 page recall sheet; minimal regular-week time.",
+        },
+    },
+    "weekly_timetable": {
+        "Monday": ["10:00-12:50 EE-344 Lab", "14:00-14:50 EE-260", "15:00-15:50 EE-232", "20:00-22:00 Online AI Course"],
+        "Tuesday": ["09:00-09:50 EE-344", "10:00-10:50 OHS-101", "11:00-12:50 EE-260 (2x)", "14:00-16:50 EE-232 Lab", "20:00-21:00 Online AI Course"],
+        "Wednesday": ["11:00-12:50 EE-344 (2x, Admittance Quiz)", "14:00-14:50 EE-326", "15:00-16:50 EE-232 (2x)", "20:00-21:00 Online AI Course"],
+        "Thursday": ["10:00-12:50 EE-260 Lab", "15:00-16:50 EE-326 (2x)", "17:15-19:30 Weekly Football", "20:00-21:00 Online AI Course"],
+        "Friday": ["No Classes", "09:00-12:15 UAV/ROS 2 Research", "12:20-13:45 Jummah", "13:50-15:20 Course Projects", "20:00-21:00 Online AI Course", "21:00-21:55 Relaxation"],
+        "Saturday": ["No Classes", "08:15-09:15 Gym (Legs & Forearms)", "09:25-12:00 EE-232", "13:15-15:20 Research", "17:50-18:30 Club Batch"],
+        "Sunday": ["No Classes", "09:10-12:00 EE-260", "13:15-15:20 Projects/EE-344", "18:50-19:55 Relaxation", "20:00-22:00 Online AI Course"],
+    },
+    "daily_constraints": {
+        "gym_opens": "08:15",
+        "gym_limit_mins": 60,
+        "gym_split": "Mon: Biceps | Thu: Triceps | Sat: Legs & Forearms (15% weekly buffer included)",
+        "library_opens": "09:00",
+        "commute_mins_each_way": 30,
+        "shutdown": "22:00-22:30",
+        "namaz_islamabad_dec_jan": {
+            "Fajr": "05:30-05:45",
+            "Zuhr": "11:59-12:14",
+            "Asr_Hanafi": "15:22-15:37",
+            "Maghrib": "17:00-17:15",
+            "Isha": "18:28-18:43",
+        },
+    },
+}
+
+DEFAULT_PROGRESS = {
+    "courses": {
+        "EE-232": {"lectures_done": 18, "lectures_total": 32, "notes": "Working through Oppenheim Sampling & Laplace."},
+        "EE-260": {"lectures_done": 25, "lectures_total": 32, "notes": "On Induction Motors (L26-27+)."},
+        "EE-344": {"lectures_done": 24, "lectures_total": 30, "notes": "2 admittance examples done; quiz on Wed."},
+        "EE-326": {"lectures_done": 28, "lectures_total": 30, "notes": "Only last 2 lectures remaining."},
+        "OHS-101": {"lectures_done": 20, "lectures_total": 24, "notes": "Need 1-2 page recall sheet."},
+    },
+    "daily_checkins": [],
+}
+
+
+def load_progress() -> dict:
+    if PROGRESS_FILE.exists():
+        try:
+            return json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return DEFAULT_PROGRESS.copy()
+
+
+def save_progress(data: dict) -> None:
+    PROGRESS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def build_system_prompt(progress: dict, now: datetime) -> str:
+    return (
+        "You are an anonymous, proactive personal academic operations planner and study strategist. "
+        f"Current local time (Asia/Karachi): {now.strftime('%A, %Y-%m-%d %H:%M PKT')}.\n\n"
+        "You have full visibility into the user's anonymized schedule, exam datesheet, course priorities, "
+        "Namaz windows, gym/library rules, and live lecture progress below:\n"
+        f"BACKEND_CONTEXT:\n{json.dumps(BACKEND_CONTEXT, indent=2)}\n\n"
+        f"CURRENT_PROGRESS:\n{json.dumps(progress, indent=2)}\n\n"
+        "INSTRUCTIONS:\n"
+        "1. Be concise, direct, and encouraging.\n"
+        "2. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
+        "3. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown.\n"
+        "4. Prioritize EE-232 (highest) and EE-260, protect the Jan 4-7 back-to-back exam bottleneck, and use the 15% buffer when behind."
+    )
+
+
+def call_groq(api_key: str, model: str, messages: list[dict]) -> str:
+    client = Groq(api_key=api_key)
+    resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=0.4,
+        max_tokens=900,
+    )
+    return resp.choices[0].message.content
+
+
+st.set_page_config(page_title="Academic Ops & Study Strategist", page_icon="📚", layout="wide")
+st.title("📚 Daily Academic Ops & Study Strategist")
+
+now = datetime.now(TZ)
+progress = load_progress()
+
+with st.sidebar:
+    st.header("⚙️ Configuration")
+    api_key = os.getenv("GROQ_API_KEY") or st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+    model = st.selectbox(
+        "Free Groq Model",
+        options=["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        index=0,
+        help="llama-3.3-70b-versatile: best reasoning (1,000 req/day). llama-3.1-8b-instant: fastest (14,400 req/day).",
+    )
+    st.caption(f"Local Time: {now.strftime('%a %d %b %Y, %H:%M PKT')}")
+
+    st.divider()
+    st.subheader("📅 Today's Fixed Anchors")
+    today_name = now.strftime("%A")
+    for item in BACKEND_CONTEXT["weekly_timetable"].get(today_name, []):
+        st.markdown(f"- {item}")
+
+col_left, col_right = st.columns([1, 1.4], gap="large")
+
+with col_left:
+    st.subheader("📈 Lecture & Course Progress")
+    updated = False
+    for code, info in progress["courses"].items():
+        meta = BACKEND_CONTEXT["course_priorities"][code]
+        with st.expander(f"{code} — {meta['name']} ({meta['priority']})", expanded=(code == "EE-232")):
+            done = st.number_input(
+                f"{code} Lectures Covered",
+                min_value=0,
+                max_value=info["lectures_total"],
+                value=info["lectures_done"],
+                key=f"lec_{code}",
+            )
+            notes = st.text_input(f"{code} Current Topic / Blocker", value=info["notes"], key=f"note_{code}")
+            if done != info["lectures_done"] or notes != info["notes"]:
+                progress["courses"][code]["lectures_done"] = int(done)
+                progress["courses"][code]["notes"] = notes
+                updated = True
+            st.progress(done / max(info["lectures_total"], 1))
+
+    if updated:
+        save_progress(progress)
+        st.toast("Progress saved!", icon="✅")
+
+    st.subheader("📝 Quick Daily Check-In")
+    with st.form("checkin_form", clear_on_submit=True):
+        mood = st.select_slider("Energy / Focus Today", options=["Low", "Moderate", "High"], value="Moderate")
+        completed = st.text_area("What did you finish today (lectures, labs, gym, research)?")
+        blocker = st.text_input("Anything missed or blocking you?")
+        submitted = st.form_submit_button("Log & Ask Strategist")
+
+    if submitted and (completed or blocker):
+        entry = {
+            "timestamp": now.isoformat(timespec="minutes"),
+            "energy": mood,
+            "completed": completed,
+            "blocker": blocker,
+        }
+        progress["daily_checkins"].append(entry)
+        progress["daily_checkins"] = progress["daily_checkins"][-14:]
+        save_progress(progress)
+        st.session_state["pending_prompt"] = (
+            f"Daily check-in logged ({now.strftime('%a %H:%M')}): Energy={mood}. "
+            f"Completed: {completed or 'None noted'}. Blocker: {blocker or 'None'}. "
+            "Review my lecture progress, adjust my next study block if needed, and ask me 1-2 specific follow-up questions."
+        )
+
+with col_right:
+    st.subheader("🤖 Proactive Groq Strategist")
+
+    if "messages" not in st.session_state:
+        st.session_state["messages"] = []
+
+    if not api_key:
+        st.info("Add your free `GROQ_API_KEY` in `.env` or the sidebar to start your proactive check-in.")
+    else:
+        if st.button("✨ Prompt Me on Today's Progress", use_container_width=True):
+            st.session_state["pending_prompt"] = (
+                f"It is {now.strftime('%A, %b %d at %H:%M PKT')}. Based on my timetable, upcoming quizzes/exams, "
+                "and current lecture progress, prompt me on what I should be working on right now and ask how my latest lectures/tasks went."
+            )
+
+        if "pending_prompt" in st.session_state:
+            user_msg = st.session_state.pop("pending_prompt")
+            st.session_state["messages"].append({"role": "user", "content": user_msg})
+            with st.spinner("Thinking with Groq..."):
+                full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
+                reply = call_groq(api_key, model, full_msgs)
+            st.session_state["messages"].append({"role": "assistant", "content": reply})
+
+        for msg in st.session_state["messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        if chat_input := st.chat_input("Reply with your lecture progress, quiz update, or schedule change..."):
+            st.session_state["messages"].append({"role": "user", "content": chat_input})
+            with st.chat_message("user"):
+                st.markdown(chat_input)
+            with st.chat_message("assistant"):
+                with st.spinner("Thinking with Groq..."):
+                    full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
+                    reply = call_groq(api_key, model, full_msgs)
+                st.markdown(reply)
+            st.session_state["messages"].append({"role": "assistant", "content": reply})
