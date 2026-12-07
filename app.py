@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import requests
 import streamlit as st
 from dotenv import load_dotenv
-from groq import Groq, NotFoundError
+from groq import APIStatusError, Groq, NotFoundError, RateLimitError
 
 load_dotenv()
 
@@ -19,8 +19,8 @@ GIST_FILENAME = "nust_academic_progress.json"
 FALLBACK_MODELS = [
     "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
     "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
     "qwen/qwen3-32b",
     "openai/gpt-oss-20b",
 ]
@@ -40,60 +40,27 @@ BACKEND_CONTEXT = {
         {"date": "2027-01-07", "time": "13:30-16:30", "course": "EE-260 Electrical Machines"},
     ],
     "course_priorities": {
-        "EE-232": {
-            "name": "Signals & Systems",
-            "priority": "HIGHEST (Weakest / Far Behind)",
-            "text": "Oppenheim",
-            "focus": "Sampling, Laplace Transforms, ROC, LTI stability; pre-emptive lock before Jan 4-7 bottleneck.",
-        },
-        "EE-260": {
-            "name": "Electrical Machines",
-            "priority": "MODERATE-HIGH",
-            "text": "Chapman",
-            "focus": "Induction Motors (L26-27+), Synchronous Generators, numericals & quizzes.",
-        },
-        "EE-344": {
-            "name": "Wave Propagation & Antennas",
-            "priority": "MODERATE + Immediate Quiz",
-            "text": "Cheng / Sadiku",
-            "focus": "Smith Chart admittance & stub-matching (lambda-scale method), waveguides, antennas.",
-        },
-        "EE-326": {
-            "name": "Probability & Statistics",
-            "priority": "STRONG / MAINTENANCE",
-            "text": "Walpole",
-            "focus": "Catch up on last 2 lectures + timed past-paper mocks on Dec 30-31.",
-        },
-        "OHS-101": {
-            "name": "Occupational Health & Safety",
-            "priority": "LOW OVERHEAD",
-            "text": "Lecture Slides",
-            "focus": "Condense slides into a 1-2 page recall sheet; minimal regular-week time.",
-        },
+        "EE-232": {"name": "Signals & Systems", "priority": "HIGHEST (Weakest)", "text": "Oppenheim"},
+        "EE-260": {"name": "Electrical Machines", "priority": "MODERATE-HIGH", "text": "Chapman"},
+        "EE-344": {"name": "Wave Propagation & Antennas", "priority": "MODERATE + Wed Quiz", "text": "Cheng/Sadiku"},
+        "EE-326": {"name": "Probability & Statistics", "priority": "STRONG / MAINTENANCE", "text": "Walpole"},
+        "OHS-101": {"name": "Occupational Health & Safety", "priority": "LOW OVERHEAD", "text": "Slides"},
     },
     "weekly_timetable": {
-        "Monday": ["10:00-12:50 EE-344 Lab", "14:00-14:50 EE-260", "15:00-15:50 EE-232", "20:00-22:00 Online AI Course"],
-        "Tuesday": ["09:00-09:50 EE-344", "10:00-10:50 OHS-101", "11:00-12:50 EE-260 (2x)", "14:00-16:50 EE-232 Lab", "20:00-21:00 Online AI Course"],
-        "Wednesday": ["11:00-12:50 EE-344 (2x, Admittance Quiz)", "14:00-14:50 EE-326", "15:00-16:50 EE-232 (2x)", "20:00-21:00 Online AI Course"],
-        "Thursday": ["10:00-12:50 EE-260 Lab", "15:00-16:50 EE-326 (2x)", "17:15-19:30 Weekly Football", "20:00-21:00 Online AI Course"],
-        "Friday": ["No Classes", "09:00-12:15 UAV/ROS 2 Research", "12:20-13:45 Jummah", "13:50-15:20 Course Projects", "20:00-21:00 Online AI Course", "21:00-21:55 Relaxation"],
-        "Saturday": ["No Classes", "08:15-09:15 Gym (Legs & Forearms)", "09:25-12:00 EE-232", "13:15-15:20 Research", "17:50-18:30 Club Batch"],
-        "Sunday": ["No Classes", "09:10-12:00 EE-260", "13:15-15:20 Projects/EE-344", "18:50-19:55 Relaxation", "20:00-22:00 Online AI Course"],
+        "Monday": ["10:00-12:50 EE-344 Lab", "14:00 EE-260", "15:00 EE-232", "20:00-22:00 AI Course"],
+        "Tuesday": ["09:00 EE-344", "10:00 OHS-101", "11:00-12:50 EE-260", "14:00-16:50 EE-232 Lab", "20:00-21:00 AI Course"],
+        "Wednesday": ["11:00-12:50 EE-344 (Quiz)", "14:00 EE-326", "15:00-16:50 EE-232", "20:00-21:00 AI Course"],
+        "Thursday": ["10:00-12:50 EE-260 Lab", "15:00-16:50 EE-326", "17:15-19:30 Football", "20:00-21:00 AI Course"],
+        "Friday": ["No Classes", "09:00-12:15 Research", "12:20-13:45 Jummah", "13:50-15:20 Projects", "20:00-21:00 AI Course"],
+        "Saturday": ["No Classes", "08:15-09:15 Gym(Legs)", "09:25-12:00 EE-232", "13:15-15:20 Research", "17:50 Club"],
+        "Sunday": ["No Classes", "09:10-12:00 EE-260", "13:15-15:20 Projects/EE-344", "20:00-22:00 AI Course"],
     },
     "daily_constraints": {
-        "gym_opens": "08:15",
-        "gym_limit_mins": 60,
-        "gym_split": "Mon: Biceps | Thu: Triceps | Sat: Legs & Forearms (15% weekly buffer included)",
+        "gym": "Opens 08:15, 60m max (Mon:Biceps, Thu:Triceps, Sat:Legs+Forearms)",
         "library_opens": "09:00",
-        "commute_mins_each_way": 30,
+        "commute_each_way": "30m",
         "shutdown": "22:00-22:30",
-        "namaz_islamabad_dec_jan": {
-            "Fajr": "05:30-05:45",
-            "Zuhr": "11:59-12:14",
-            "Asr_Hanafi": "15:22-15:37",
-            "Maghrib": "17:00-17:15",
-            "Isha": "18:28-18:43",
-        },
+        "namaz_dec_jan": "Fajr 05:30-05:45 | Zuhr 11:59-12:14 | Asr 15:22-15:37 | Maghrib 17:00-17:15 | Isha 18:28-18:43",
     },
 }
 
@@ -141,7 +108,6 @@ def fetch_available_models(api_key: str) -> list[str]:
 
 
 def load_progress() -> tuple[dict, str]:
-    """Load progress from private GitHub Gist if configured; otherwise fall back to local JSON."""
     gh_token = get_secret("GITHUB_TOKEN")
     gist_id = get_secret("GIST_ID")
 
@@ -194,16 +160,16 @@ def build_bookmarklet(app_url: str) -> str:
         "javascript:(function(){"
         "var rows=[];"
         "document.querySelectorAll('table tr').forEach(function(tr){"
-        "var cells=Array.from(tr.querySelectorAll('th,td')).map(function(c){return c.innerText.trim();});"
+        "var cells=Array.from(tr.querySelectorAll('th,td')).map(function(c){return c.innerText.replace(/\\s+/g,' ').trim();});"
         "if(cells.length>=2)rows.push(cells);"
         "});"
         "var cards=[];"
         "document.querySelectorAll('.card,.uk-card,[class*=card]').forEach(function(el){"
         "var t=el.innerText.replace(/\\s+/g,' ').trim();"
-        "if(t.length>5&&t.length<400)cards.push(t);"
+        "if(t.length>5&&t.length<300)cards.push(t);"
         "});"
-        "var snippet=rows.length?{}:{text:document.body.innerText.slice(0,2500)};"
-        "var payload=Object.assign({url:location.pathname,title:document.title,tables:rows.slice(0,200),cards:cards.slice(0,30)},snippet);"
+        "var snippet=rows.length?{}:{text:document.body.innerText.slice(0,1800)};"
+        "var payload=Object.assign({url:location.pathname,title:document.title,tables:rows.slice(0,120),cards:cards.slice(0,20)},snippet);"
         "var b64=btoa(unescape(encodeURIComponent(JSON.stringify(payload))));"
         f"window.open('{app_url.rstrip('/')}/?qalam_data='+encodeURIComponent(b64),'_blank');"
         "})();"
@@ -211,31 +177,53 @@ def build_bookmarklet(app_url: str) -> str:
     return js
 
 
+def compact_qalam_summary(synced_pages: dict) -> str:
+    """Compress synced Qalam tables into compact pipe-separated lines to stay well under Groq's 8K TPM limit."""
+    if not synced_pages:
+        return "None synced yet."
+    out = []
+    for p_key, p_val in synced_pages.items():
+        data = p_val.get("data", {})
+        title = data.get("title") or p_key
+        out.append(f"[{title} ({p_key})]")
+        for row in data.get("tables", [])[:60]:
+            cleaned = [str(c).replace("\n", " ").strip() for c in row if str(c).strip()]
+            if cleaned:
+                out.append(" | ".join(cleaned))
+        if not data.get("tables") and data.get("cards"):
+            out.extend(data["cards"][:10])
+    return "\n".join(out)[:5500]
+
+
 def build_system_prompt(progress: dict, now: datetime) -> str:
+    compact_ctx = json.dumps(BACKEND_CONTEXT, separators=(",", ":"))
+    compact_courses = json.dumps(progress.get("courses", {}), separators=(",", ":"))
+    compact_checkins = json.dumps(progress.get("daily_checkins", [])[-5:], separators=(",", ":"))
+    qalam_txt = compact_qalam_summary(progress.get("synced_qalam_pages", {}))
+
     return (
         "You are an anonymous, proactive personal academic operations planner and study strategist. "
-        f"Current local time (Asia/Karachi): {now.strftime('%A, %Y-%m-%d %H:%M PKT')}.\n\n"
-        "You have full visibility into the user's anonymized schedule, exam datesheet, course priorities, "
-        "Namaz windows, gym/library rules, live lecture progress, and any synced Qalam grade pages below:\n"
-        f"BACKEND_CONTEXT:\n{json.dumps(BACKEND_CONTEXT, indent=2)}\n\n"
-        f"CURRENT_PROGRESS:\n{json.dumps(progress, indent=2)}\n\n"
-        "GRADING & INTERPRETATION RULES (CRITICAL):\n"
-        "1. In Qalam/LMS tables, any score of 0, 0.0, or 0% (especially when the class average is also 0 or blank) means "
-        "**RESULT NOT UPLOADED YET**—NEVER treat it as zero marks obtained or a failing score.\n"
-        "2. Evaluate performance using **relative grading**: compare the user's non-zero obtained marks/percentage against the **overall class average** for each assessment.\n"
-        "3. Only flag a subject as needing **SEVERE HELP** for an A grade if its uploaded (non-zero) mids/quizzes are meaningfully below the class average OR its lecture standing is far behind (e.g., EE-232).\n\n"
-        "GENERAL INSTRUCTIONS:\n"
-        "4. Be concise, direct, and encouraging.\n"
-        "5. Proactively ask targeted follow-up questions about today's lectures, labs, quizzes, or missed blocks.\n"
-        "6. Respect all hard constraints: no library before 09:00, 30-min commute, 1-hr gym limit, Namaz breaks, and 22:00-22:30 shutdown."
+        f"Local time (Asia/Karachi): {now.strftime('%a %Y-%m-%d %H:%M PKT')}.\n"
+        f"CONTEXT:{compact_ctx}\n"
+        f"LECTURES:{compact_courses}\n"
+        f"RECENT_CHECKINS:{compact_checkins}\n"
+        f"QALAM_GRADES:\n{qalam_txt}\n\n"
+        "GRADING RULES:\n"
+        "1. Any score of 0, 0.0, or 0% (especially if class avg is 0/blank) means RESULT NOT UPLOADED YET—never treat it as 0 marks.\n"
+        "2. Use relative grading: compare uploaded (non-zero) marks against the overall class average.\n"
+        "3. Flag SEVERE HELP only when uploaded marks are meaningfully below class avg or lectures are far behind (EE-232).\n"
+        "4. Be concise, respect all gym/library/Namaz/shutdown constraints, and ask 1-2 targeted follow-up questions."
     )
 
 
 def call_groq(api_key: str, model: str, available_models: list[str], messages: list[dict]) -> str:
     client = Groq(api_key=api_key)
-    candidates = [model] + [m for m in available_models if m != model]
+    candidates = [model] + [
+        m for m in ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"]
+        if m != model and m in available_models
+    ]
     last_err = None
-    for candidate in candidates[:3]:
+    for candidate in candidates:
         try:
             resp = client.chat.completions.create(
                 model=candidate,
@@ -244,14 +232,19 @@ def call_groq(api_key: str, model: str, available_models: list[str], messages: l
                 max_tokens=900,
             )
             if candidate != model:
-                st.toast(f"Switched to available model: {candidate}", icon="🔄")
+                st.toast(f"Token limit reached on {model}; switched to {candidate}", icon="🔄")
             return resp.choices[0].message.content
-        except NotFoundError as e:
+        except (NotFoundError, RateLimitError) as e:
             last_err = e
             continue
+        except APIStatusError as e:
+            if e.status_code == 413:
+                last_err = e
+                continue
+            return f"⚠️ Groq API error: {e}"
         except Exception as e:
             return f"⚠️ Groq API error: {e}"
-    return f"⚠️ No matching Groq model found (`{model}`). Details: {last_err}"
+    return f"⚠️ Groq rate/token limit reached across models. Details: {last_err}"
 
 
 st.set_page_config(page_title="Academic Ops & Study Strategist", page_icon="📚", layout="wide")
@@ -289,7 +282,7 @@ with st.sidebar:
         "Free Groq Model",
         options=available_models,
         index=default_idx,
-        help="Defaults to openai/gpt-oss-120b.",
+        help="Defaults to openai/gpt-oss-120b (auto-falls back to higher-TPM models if a 413/429 occurs).",
     )
     st.caption(f"Storage: {storage_status}")
     if "Local" in storage_status:
@@ -396,7 +389,7 @@ with col_right:
             user_msg = st.session_state.pop("pending_prompt")
             st.session_state["messages"].append({"role": "user", "content": user_msg})
             with st.spinner("Thinking with Groq..."):
-                full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
+                full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-6:]
                 reply = call_groq(api_key, model, available_models, full_msgs)
             st.session_state["messages"].append({"role": "assistant", "content": reply})
 
@@ -410,7 +403,7 @@ with col_right:
                 st.markdown(chat_input)
             with st.chat_message("assistant"):
                 with st.spinner("Thinking with Groq..."):
-                    full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-10:]
+                    full_msgs = [{"role": "system", "content": build_system_prompt(progress, now)}] + st.session_state["messages"][-6:]
                     reply = call_groq(api_key, model, available_models, full_msgs)
                 st.markdown(reply)
             st.session_state["messages"].append({"role": "assistant", "content": reply})
